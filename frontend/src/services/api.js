@@ -1,481 +1,206 @@
-const API_URL =
-    import.meta.env.VITE_API_URL ||
-    "http://localhost:8000";
+export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+
+const NO_REFRESH = [
+  "/auth/login",
+  "/auth/register",
+  "/auth/refresh",
+  "/auth/forgot-password",
+  "/auth/reset-password",
+];
 
 let refreshPromise = null;
 
-function saveAuthTokens(data) {
-    if (data?.access_token) {
-        localStorage.setItem("access_token", data.access_token);
-    }
-
-    if (data?.refresh_token) {
-        localStorage.setItem("refresh_token", data.refresh_token);
-    }
+export function getStoredUser() {
+  try {
+    return JSON.parse(localStorage.getItem("user") || "null");
+  } catch {
+    return null;
+  }
 }
 
-
-function clearAuthTokens() {
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("refresh_token");
+export function isAuthenticated() {
+  return Boolean(localStorage.getItem("access_token"));
 }
 
-
-function getErrorMessage(
-    data,
-    fallback = "Something went wrong"
-) {
-    if (typeof data?.detail === "string") {
-        return data.detail;
-    }
-
-    if (Array.isArray(data?.detail)) {
-        return data.detail
-            .map(
-                (item) =>
-                    item?.msg ||
-                    item?.message ||
-                    ""
-            )
-            .filter(Boolean)
-            .join(", ");
-    }
-
-    if (data?.detail) {
-        try {
-            return JSON.stringify(data.detail);
-        } catch {
-            return fallback;
-        }
-    }
-
-    if (typeof data?.message === "string") {
-        return data.message;
-    }
-
-    return fallback;
+export function saveSession(data) {
+  if (data?.access_token) localStorage.setItem("access_token", data.access_token);
+  if (data?.refresh_token) localStorage.setItem("refresh_token", data.refresh_token);
+  if (data?.user) localStorage.setItem("user", JSON.stringify(data.user));
 }
 
-async function refreshAccessToken() {
-    const refreshToken =
-        localStorage.getItem("refresh_token");
-
-    if (!refreshToken) {
-        throw new Error(
-            "No refresh token available"
-        );
-    }
-
-    if (!refreshPromise) {
-        refreshPromise = (async () => {
-            try {
-                const response = await fetch(
-                    `${API_URL}/auth/refresh`,
-                    {
-                        method: "POST",
-                        headers: {
-                            "Content-Type":
-                                "application/json",
-                        },
-                        credentials: "include",
-                        body: JSON.stringify({
-                            refresh_token:
-                                refreshToken,
-                        }),
-                    }
-                );
-
-                const contentType =
-                    response.headers.get(
-                        "content-type"
-                    ) || "";
-
-                let data = null;
-
-                if (
-                    contentType.includes(
-                        "application/json"
-                    )
-                ) {
-                    try {
-                        data =
-                            await response.json();
-                    } catch {
-                        data = null;
-                    }
-                }
-
-                if (
-                    !response.ok ||
-                    !data?.access_token
-                ) {
-                    clearAuthTokens();
-                    localStorage.removeItem(
-                        "user"
-                    );
-
-                    throw new Error(
-                        getErrorMessage(
-                            data,
-                            "Your session has expired. Please login again."
-                        )
-                    );
-                }
-
-                saveAuthTokens(data);
-
-                return data.access_token;
-            } finally {
-                refreshPromise = null;
-            }
-        })();
-    }
-
-    return refreshPromise;
+export function clearSession() {
+  localStorage.removeItem("access_token");
+  localStorage.removeItem("refresh_token");
+  localStorage.removeItem("user");
+  refreshPromise = null;
 }
 
-export async function apiRequest(
-    endpoint,
-    options = {},
-    retry = true
-) {
-    const token =
-        localStorage.getItem(
-            "access_token"
-        );
+function errorMessage(data, fallback) {
+  if (typeof data?.detail === "string") return data.detail;
+  if (Array.isArray(data?.detail)) {
+    const joined = data.detail
+      .map((item) => item?.msg || item?.message || "")
+      .filter(Boolean)
+      .join(", ");
+    if (joined) return joined;
+  }
+  if (typeof data?.message === "string") return data.message;
+  return fallback;
+}
 
-    const headers = {
-        ...(options.headers || {}),
-    };
+async function readBody(response) {
+  const type = response.headers.get("content-type") || "";
+  try {
+    return type.includes("application/json") ? await response.json() : await response.text();
+  } catch {
+    return null;
+  }
+}
 
-    const isFormData =
-        options.body instanceof FormData;
+function refreshAccessToken() {
+  if (refreshPromise) return refreshPromise;
 
-    if (
-        !isFormData &&
-        !headers["Content-Type"] &&
-        !headers["content-type"]
-    ) {
-        headers["Content-Type"] =
-            "application/json";
-    }
-
-    if (token) {
-        headers.Authorization =
-            `Bearer ${token}`;
-    }
-
-    let response;
-
+  refreshPromise = (async () => {
     try {
-        response = await fetch(
-            `${API_URL}${endpoint}`,
-            {
-                ...options,
-                headers,
-                credentials: "include",
-            }
-        );
+      const refreshToken = localStorage.getItem("refresh_token");
+      if (!refreshToken) throw new Error("No refresh token available");
+
+      const response = await fetch(`${API_URL}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      const data = await readBody(response);
+
+      if (!response.ok || !data?.access_token) {
+        throw new Error(errorMessage(data, "Your session has expired. Please sign in again."));
+      }
+
+      saveSession(data);
+      return data.access_token;
+    } catch (error) {
+      clearSession();
+      throw error;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+export async function apiRequest(endpoint, options = {}, retry = true) {
+  const headers = { ...options.headers };
+
+  if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const token = localStorage.getItem("access_token");
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  let response;
+  try {
+    response = await fetch(`${API_URL}${endpoint}`, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new Error("Unable to reach the server. Please make sure the backend is running.");
+  }
+
+  if (response.status === 401 && retry && !NO_REFRESH.includes(endpoint)) {
+    try {
+      await refreshAccessToken();
     } catch {
-        throw new Error(
-            "Unable to connect to the server. Please make sure the backend is running."
-        );
+      throw new Error("Your session has expired. Please sign in again.");
     }
+    return apiRequest(endpoint, options, false);
+  }
 
-    const contentType =
-        response.headers.get(
-            "content-type"
-        ) || "";
+  const data = await readBody(response);
 
-    let data = null;
+  if (!response.ok) {
+    throw new Error(errorMessage(data, `Request failed (${response.status})`));
+  }
 
-    if (
-        contentType.includes(
-            "application/json"
-        )
-    ) {
-        try {
-            data = await response.json();
-        } catch {
-            data = null;
-        }
-    } else {
-        try {
-            const text =
-                await response.text();
-
-            data = text || null;
-        } catch {
-            data = null;
-        }
-    }
-
-    const shouldNotRefresh =
-        endpoint === "/auth/login" ||
-        endpoint === "/auth/register" ||
-        endpoint === "/auth/refresh" ||
-        endpoint === "/auth/forgot-password" ||
-        endpoint === "/auth/reset-password";
-
-    if (
-        response.status === 401 &&
-        retry &&
-        !shouldNotRefresh
-    ) {
-        try {
-            await refreshAccessToken();
-            return apiRequest(
-                endpoint,
-                options,
-                false
-            );
-        } catch {
-            clearAuthTokens();
-            localStorage.removeItem(
-                "user"
-            );
-
-            throw new Error(
-                "Your session has expired. Please login again."
-            );
-        }
-    }
-
-    if (!response.ok) {
-        throw new Error(
-            getErrorMessage(
-                data,
-                response.status === 401
-                    ? "Unauthorized request"
-                    : `Request failed (${response.status})`
-            )
-        );
-    }
-
-    return data;
+  return data;
 }
 
-export async function loginUser(
-    email,
-    password
-) {
-    const data = await apiRequest(
-        "/auth/login",
-        {
-            method: "POST",
-            body: JSON.stringify({
-                email: email
-                    .trim()
-                    .toLowerCase(),
-                password,
-            }),
-        },
-        false
-    );
-    saveAuthTokens(data);
+const post = (endpoint, body, retry) =>
+  apiRequest(endpoint, { method: "POST", body: JSON.stringify(body) }, retry);
 
-    if (data?.user) {
-        localStorage.setItem(
-            "user",
-            JSON.stringify(data.user)
-        );
-    }
+const patch = (endpoint) => apiRequest(endpoint, { method: "PATCH" });
 
-    return data;
+export async function loginUser(email, password) {
+  const data = await post("/auth/login", { email: email.trim().toLowerCase(), password }, false);
+  saveSession(data);
+  return data;
 }
 
-export async function registerUser(
-    name,
-    email,
-    password
-) {
-    return apiRequest(
-        "/auth/register",
-        {
-            method: "POST",
-            body: JSON.stringify({
-                name: name.trim(),
-                email: email
-                    .trim()
-                    .toLowerCase(),
-                password,
-            }),
-        },
-        false
-    );
-}
+export const registerUser = (name, email, password) =>
+  post("/auth/register", { name: name.trim(), email: email.trim().toLowerCase(), password }, false);
 
 export async function logoutUser() {
-    const refreshToken =
-        localStorage.getItem(
-            "refresh_token"
-        );
-
-    try {
-        if (refreshToken) {
-            await apiRequest(
-                "/auth/logout",
-                {
-                    method: "POST",
-                    body: JSON.stringify({
-                        refresh_token:
-                            refreshToken,
-                    }),
-                },
-                false
-            );
-        }
-    } 
-    
-    catch {
-    } 
-    
-    finally {
-        clearAuthTokens();
-
-        localStorage.removeItem(
-            "user"
-        );
-        refreshPromise = null;
-    }
+  const refreshToken = localStorage.getItem("refresh_token");
+  try {
+    if (refreshToken) await post("/auth/logout", { refresh_token: refreshToken }, false);
+  } catch {
+    clearSession();
+  }
+  clearSession();
 }
 
-export async function requestPasswordReset(
-    email
-) {
-    return apiRequest(
-        "/auth/forgot-password",
-        {
-            method: "POST",
-            body: JSON.stringify({
-                email: email
-                    .trim()
-                    .toLowerCase(),
-            }),
-        },
-        false
-    );
+export const requestPasswordReset = (email) =>
+  post("/auth/forgot-password", { email: email.trim().toLowerCase() }, false);
+
+export const resetPassword = (token, newPassword) =>
+  post("/auth/reset-password", { token: token.trim(), new_password: newPassword }, false);
+
+export async function completeGoogleLogin() {
+  const response = await fetch(`${API_URL}/auth/google/session`, { credentials: "include" });
+  const data = await readBody(response);
+
+  if (!response.ok || !data?.access_token) {
+    throw new Error(errorMessage(data, "Google authentication failed"));
+  }
+
+  saveSession(data);
+  return data;
 }
 
-export async function resetPassword(
-    token,
-    newPassword
-) {
-    return apiRequest(
-        "/auth/reset-password",
-        {
-            method: "POST",
-            body: JSON.stringify({
-                token: token.trim(),
-                new_password:
-                    newPassword,
-            }),
-        },
-        false
-    );
+export const listInterviews = () => apiRequest("/interviews/");
+export const getInterview = (id) => apiRequest(`/interviews/${id}`);
+export const createInterview = (payload) => post("/interviews/", payload);
+export const startInterview = (id) => patch(`/interviews/${id}/start`);
+export const completeInterview = (id) => patch(`/interviews/${id}/complete`);
+export const getQuestions = (id) => apiRequest(`/interviews/${id}/questions`);
+export const getResult = (id) => apiRequest(`/interviews/${id}/result`);
+export const submitAnswer = (id, payload) => post(`/interviews/${id}/answers`, payload);
+
+export function sendFaceFrame(id, blob) {
+  const form = new FormData();
+  form.append("frame", blob, "frame.jpg");
+  return apiRequest(`/interviews/${id}/face-frame`, { method: "POST", body: form });
 }
 
-export async function createInterview(
-    interviewData
-) {
-    return apiRequest(
-        "/interviews/",
-        {
-            method: "POST",
-            body: JSON.stringify(
-                interviewData
-            ),
-        }
-    );
-}
-
-export async function saveKnowledgeText(
-    sourceType,
-    sourceName,
+export const saveKnowledgeText = (sourceType, sourceName, content, interviewId = null) =>
+  post("/knowledge/text", {
+    source_type: sourceType,
+    source_name: sourceName,
     content,
-    interviewId = null
-) {
-    return apiRequest(
-        "/knowledge/text",
-        {
-            method: "POST",
-            body: JSON.stringify({
-                source_type:
-                    sourceType,
-                source_name:
-                    sourceName,
-                content,
-                interview_id:
-                    interviewId,
-            }),
-        }
-    );
+    interview_id: interviewId,
+  });
+
+export function uploadKnowledgeDocument(file, sourceType = "resume", interviewId = null) {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("source_type", sourceType);
+  if (interviewId !== null && interviewId !== undefined) {
+    form.append("interview_id", String(interviewId));
+  }
+  return apiRequest("/knowledge/upload", { method: "POST", body: form });
 }
 
-export async function uploadKnowledgeDocument(
-    file,
-    sourceType = "resume",
-    interviewId = null
-) {
-    const formData =
-        new FormData();
-
-    formData.append(
-        "file",
-        file
-    );
-
-    formData.append(
-        "source_type",
-        sourceType
-    );
-
-    if (
-        interviewId !== null &&
-        interviewId !== undefined
-    ) {
-        formData.append(
-            "interview_id",
-            String(interviewId)
-        );
-    }
-
-    return apiRequest(
-        "/knowledge/upload",
-        {
-            method: "POST",
-            body: formData,
-        }
-    );
-}
-
-export async function getKnowledgeSources() {
-    return apiRequest(
-        "/knowledge/",
-        {
-            method: "GET",
-        }
-    );
-}
-
-export async function deleteKnowledgeSource(
-    sourceType,
-    interviewId = null
-) {
-    const query =
-        interviewId !== null &&
-        interviewId !== undefined
-            ? `?interview_id=${encodeURIComponent(
-                  interviewId
-              )}`
-            : "";
-
-    return apiRequest(
-        `/knowledge/${encodeURIComponent(
-            sourceType
-        )}${query}`,
-        {
-            method: "DELETE",
-        }
-    );
-}
+export const getKnowledgeSources = () => apiRequest("/knowledge/");
