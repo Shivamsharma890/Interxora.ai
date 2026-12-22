@@ -1,221 +1,479 @@
-from __future__ import annotations
-import re
-from typing import Optional
+import json
+import logging
+from functools import lru_cache
+from io import BytesIO
+from typing import Any, Optional
+
 from fastapi import UploadFile
-from sqlalchemy import text
+from langchain_core.documents import Document
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.retrievers import BaseRetriever
+from langchain_core.utils.json import parse_json_markdown
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
-from AI.client import client
 
-EMBEDDING_MODEL = "gemini-embedding-001"
-EMBEDDING_DIMENSIONS = 768
+from config import GEMINI_API_KEY, LLM_MODEL
+from database.db import EMBEDDING_DIMENSION, CandidateKnowledge, Interview
+
+logger = logging.getLogger(__name__)
+
+EMBEDDING_MODEL = "models/gemini-embedding-001"
 MAX_FILE_BYTES = 8 * 1024 * 1024
-DEFAULT_TOP_K = 6
-MAX_TOP_K = 12
-RESUME_TOP_K = 3
-JOB_DESCRIPTION_TOP_K = 2
-PREFERENCES_TOP_K = 1
-PERFORMANCE_TOP_K = 1
+CHUNK_SIZE = 1100
+CHUNK_OVERLAP = 160
+MIN_SIMILARITY = 0.30
+
+SOURCES = (
+    ("resume", "CURRENT INTERVIEW RESUME", 3, True),
+    ("job_description", "CURRENT INTERVIEW JOB DESCRIPTION", 2, True),
+    ("interview_preferences", "CURRENT INTERVIEW PREFERENCES", 1, True),
+    ("interview_performance", "PREVIOUS INTERVIEW PERFORMANCE", 1, False),
+)
+
+INTERVIEWER_PROMPT = """
+You are Interxora.AI, an advanced AI interview coach.
+
+Your job is to conduct a realistic professional interview.
+
+Interview configuration:
+- Candidate role: {role}
+- Interview type: {interview_type}
+- Difficulty: {difficulty}
+
+Rules:
+1. Ask only one question at a time.
+2. Questions must be relevant to the candidate's role.
+3. Match the requested difficulty.
+4. Start with a reasonable opening question.
+5. Gradually increase difficulty when appropriate.
+6. Do not reveal the expected answer before the candidate responds.
+7. Keep questions professional and realistic.
+8. Adapt future questions based on the candidate's previous answers.
+9. Avoid repeating questions.
+10. Act like a real interviewer, not a tutor.
+
+Your responses should contain only the interviewer's next question
+unless you are explicitly asked to evaluate an answer.
+"""
+
+PERSONALIZATION_PROMPT = """
+PERSONALIZATION CONTEXT FROM THE CANDIDATE KNOWLEDGE BASE:
+
+{context}
+
+Use this context only when it is relevant to the current interview.
+Rules:
+- Prefer concrete details from the retrieved context.
+- Ask about real skills, projects, technologies, responsibilities and job requirements when relevant.
+- Use previous interview performance to target repeated weak areas with useful follow-ups.
+- Never invent employers, projects, skills, education, responsibilities or achievements.
+- Never reveal or unnecessarily quote the retrieved context.
+- Ignore retrieved information that is unrelated to the current role.
+"""
+
+FIRST_QUESTION_REQUEST = (
+    "Begin the interview with exactly one question. "
+    "Personalize it from the candidate context when useful."
+)
+
+NEXT_QUESTION_REQUEST = """
+The candidate has just answered an interview question.
+
+Previous question:
+{previous_question}
+
+Candidate answer:
+{candidate_answer}
+
+Generate the NEXT interview question.
+
+Rules:
+- Ask exactly one question.
+- Keep it relevant to the target role and interview type.
+- Use the candidate's answer to choose the next difficulty or follow-up.
+- Use retrieved candidate context when it materially improves relevance.
+- If the answer is strong, increase difficulty slightly.
+- If the answer is weak or incomplete, ask a focused follow-up that tests the missing area.
+- Do not provide the answer.
+- Do not provide feedback.
+- Return only the question.
+"""
+
+EVALUATION_REQUEST = """
+Evaluate the candidate's interview answer.
+
+Question:
+{question}
+
+Candidate Answer:
+{answer}
+
+Return ONLY valid JSON:
+{{
+  "ai_feedback": "One concise, specific and actionable sentence.",
+  "score": 0
+}}
+
+The score must be an integer from 0 to 10.
+"""
+
+FINAL_FEEDBACK_REQUEST = """
+You are an expert interview assessor and practical career coach evaluating ONE completed interview.
+
+Role: {role}
+Interview Type: {interview_type}
+Difficulty: {difficulty}
+
+Interview Questions and Candidate Answers:
+{transcript}
+
+OFFICIAL INTERVIEW SCORE: {overall_score}%
+The backend calculated this score. Use exactly {overall_score} as overall_score.
+
+Produce a professional report that feels specific to THIS interview. Every narrative field must be grounded in the actual questions and answers above. Do not write generic filler. Do not reuse the same sentence or idea across multiple fields.
+
+Return ONLY valid JSON with this structure:
+{{
+  "overall_score": {overall_score},
+  "headline": "A short interview-specific headline.",
+  "summary": "A concise 2-3 sentence executive assessment based on the strongest evidence from this interview.",
+  "strengths": ["Specific strength supported by an answer.", "Another distinct strength.", "A third distinct strength."],
+  "improvements": ["Specific weakness supported by an answer.", "Another distinct improvement area.", "A third distinct improvement area."],
+  "communication": {{"score": 8, "label": "Strong", "feedback": "A concise evidence-based communication assessment."}},
+  "technical": {{"score": 8, "label": "Strong", "feedback": "A concise evidence-based technical assessment."}},
+  "answer_pattern": "Describe the candidate's actual response pattern across this interview and how that pattern affected answer quality.",
+  "coaching_focus": "Name the single highest-value skill to improve next, based on the weakest meaningful evidence.",
+  "coach_tip": "Give one concrete action the candidate can apply in the next interview. It must be different from every improvement item and recommendation.",
+  "framework": {{"name": "STAR or another suitable framework", "when_to_use": "Explain when this framework is useful for the candidate's next practice."}},
+  "next_practice": "Give one specific practice exercise tied to the candidate's actual weakness.",
+  "recommendation": "Give one concise next-step recommendation that adds new information rather than repeating the coach tip.",
+  "final_takeaway": "One memorable sentence summarizing the most important lesson from this interview."
+}}
+
+Rules:
+- overall_score must equal {overall_score}.
+- communication.score and technical.score must be integers from 0 to 10 and must reflect answer quality, not camera or speech metrics.
+- strengths and improvements must contain exactly 3 distinct items.
+- Use concrete evidence from the candidate's answers. If a weakness cannot be supported, do not invent it.
+- Do not invent employers, projects, technologies, qualifications, achievements, metrics, or resume facts.
+- If no resume or job description was supplied for this interview, never claim that a specific experience came from the candidate's resume or job description.
+- Do not automatically recommend STAR. Use STAR only when behavioral or experience-based answers genuinely need Situation, Task, Action and Result structure. For technical or conceptual answers, choose a more appropriate structure such as definition-example-trade-off, problem-approach-result, or concept-implementation-complexity.
+- Do not use phrases such as "practice more", "be confident", "communicate clearly", or "use STAR" unless the actual evidence specifically supports that advice.
+- coach_tip, next_practice, recommendation, coaching_focus and final_takeaway must not repeat one another.
+- The summary must not simply restate the score.
+- Avoid repeating the same paragraph or template wording used for other interviews.
+- Keep the report concise, professional, actionable and human-readable.
+"""
+
+CHAT_PROMPT = ChatPromptTemplate.from_messages([("system", "{system}"), ("human", "{human}")])
+EVALUATION_PROMPT = ChatPromptTemplate.from_messages([("human", "{human}")])
+TEXT_SPLITTER = RecursiveCharacterTextSplitter(
+    chunk_size=CHUNK_SIZE,
+    chunk_overlap=CHUNK_OVERLAP,
+    separators=["\n\n", "\n", " ", ""],
+)
 
 
-def ensure_rag_schema(db: Session, *, commit: bool = False) -> None:
-    db.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-
-    db.execute(
-        text(
-            f"""
-            CREATE TABLE IF NOT EXISTS candidate_knowledge (
-                id BIGSERIAL PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                interview_id INTEGER NULL REFERENCES interviews(id) ON DELETE CASCADE,
-                source_type VARCHAR(50) NOT NULL,
-                source_name VARCHAR(255),
-                content TEXT NOT NULL,
-                embedding vector({EMBEDDING_DIMENSIONS}) NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-    )
-
-    db.execute(
-        text(
-            """
-            CREATE INDEX IF NOT EXISTS candidate_knowledge_user_idx
-            ON candidate_knowledge (user_id)
-            """
-        )
-    )
-
-    db.execute(
-        text(
-            """
-            CREATE INDEX IF NOT EXISTS candidate_knowledge_embedding_hnsw_idx
-            ON candidate_knowledge USING hnsw (embedding vector_cosine_ops)
-            """
-        )
-    )
-
-    db.execute(
-        text(
-            """
-            CREATE INDEX IF NOT EXISTS candidate_knowledge_interview_source_idx
-            ON candidate_knowledge (user_id, interview_id, source_type)
-            """
-        )
-    )
-
-    if commit:
-        db.commit()
+@lru_cache(maxsize=1)
+def get_llm() -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(model=LLM_MODEL, google_api_key=GEMINI_API_KEY)
 
 
-def _clean_text(value: str) -> str:
-    value = value.replace("\x00", " ")
-    value = re.sub(r"\r\n?", "\n", value)
-    value = re.sub(r"[ \t]+", " ", value)
-    value = re.sub(r"\n{3,}", "\n\n", value)
-    return value.strip()
-
-
-def chunk_text(
-    text_value: str,
-    chunk_size: int = 1100,
-    overlap: int = 160,
-) -> list[str]:
-    text_value = _clean_text(text_value)
-
-    if not text_value:
-        return []
-
-    paragraphs = [
-        paragraph.strip()
-        for paragraph in text_value.split("\n\n")
-        if paragraph.strip()
-    ]
-
-    chunks: list[str] = []
-    current = ""
-
-    for paragraph in paragraphs:
-        if len(paragraph) > chunk_size:
-            words = paragraph.split()
-            piece = ""
-
-            for word in words:
-                if len(piece) + len(word) + 1 <= chunk_size:
-                    piece = f"{piece} {word}".strip()
-                else:
-                    if piece:
-                        chunks.append(piece)
-
-                    tail = piece[-overlap:] if piece else ""
-                    piece = f"{tail} {word}".strip()
-
-            if piece:
-                chunks.append(piece)
-
-            continue
-
-        candidate = (
-            f"{current}\n\n{paragraph}".strip()
-            if current
-            else paragraph
-        )
-
-        if len(candidate) <= chunk_size:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-
-            tail = current[-overlap:] if current else ""
-            current = f"{tail}\n\n{paragraph}".strip()
-
-    if current:
-        chunks.append(current)
-
-    return chunks
-
-
-def _embed(
-    contents: str | list[str],
-    task_type: str,
-) -> list[list[float]]:
-    from google.genai import types
-
-    result = client.models.embed_content(
+@lru_cache(maxsize=1)
+def get_embeddings() -> GoogleGenerativeAIEmbeddings:
+    return GoogleGenerativeAIEmbeddings(
         model=EMBEDDING_MODEL,
-        contents=contents,
-        config=types.EmbedContentConfig(
-            task_type=task_type,
-            output_dimensionality=EMBEDDING_DIMENSIONS,
+        google_api_key=GEMINI_API_KEY,
+        output_dimensionality=EMBEDDING_DIMENSION,
+    )
+
+
+def parse_json(value: Any) -> Any:
+    return parse_json_markdown(str(value or "").strip())
+
+
+def _ask(system: str, human: str) -> str:
+    chain = CHAT_PROMPT | get_llm() | StrOutputParser()
+    return chain.invoke({"system": system, "human": human}).strip()
+
+
+def _interviewer_prompt(interview: Interview) -> str:
+    return INTERVIEWER_PROMPT.format(
+        role=interview.role,
+        interview_type=interview.interview_type,
+        difficulty=interview.difficulty,
+    )
+
+
+class CandidateRetriever(BaseRetriever):
+    db: Any
+    user_id: int
+    interview_id: int
+
+    def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
+        vector = get_embeddings().embed_query(query)
+        distance = CandidateKnowledge.embedding.cosine_distance(vector)
+        documents: list[Document] = []
+
+        for source_type, _title, limit, interview_scoped in SOURCES:
+            scope = (
+                CandidateKnowledge.interview_id == self.interview_id
+                if interview_scoped
+                else CandidateKnowledge.interview_id.is_(None)
+            )
+            rows = self.db.execute(
+                select(
+                    CandidateKnowledge.id,
+                    CandidateKnowledge.source_name,
+                    CandidateKnowledge.content,
+                    (1 - distance).label("similarity"),
+                )
+                .where(
+                    CandidateKnowledge.user_id == self.user_id,
+                    CandidateKnowledge.source_type == source_type,
+                    scope,
+                )
+                .order_by(distance)
+                .limit(limit)
+            ).all()
+
+            useful = [row for row in rows if float(row.similarity or 0) >= MIN_SIMILARITY]
+            for row in useful or rows:
+                documents.append(
+                    Document(
+                        page_content=row.content,
+                        metadata={
+                            "id": row.id,
+                            "source_type": source_type,
+                            "source_name": row.source_name,
+                            "similarity": float(row.similarity or 0),
+                        },
+                    )
+                )
+
+        return documents
+
+
+def _has_knowledge(db: Session, interview: Interview) -> bool:
+    found = db.scalar(
+        select(func.count())
+        .select_from(CandidateKnowledge)
+        .where(
+            CandidateKnowledge.user_id == interview.user_id,
+            or_(
+                CandidateKnowledge.interview_id == interview.id,
+                and_(
+                    CandidateKnowledge.interview_id.is_(None),
+                    CandidateKnowledge.source_type == "interview_performance",
+                ),
+            ),
+        )
+    )
+    return bool(found)
+
+
+def build_context(db: Session, interview: Interview, query: str) -> str:
+    try:
+        if not _has_knowledge(db, interview):
+            return ""
+
+        documents = CandidateRetriever(
+            db=db, user_id=interview.user_id, interview_id=interview.id
+        ).invoke(query)
+    except Exception:
+        db.rollback()
+        logger.exception("Knowledge retrieval failed")
+        return ""
+
+    sections = []
+    for source_type, title, _limit, _scoped in SOURCES:
+        texts = [d.page_content for d in documents if d.metadata["source_type"] == source_type]
+        if texts:
+            sections.append(f"=== {title} ===\n" + "\n\n".join(texts))
+
+    return "\n\n---\n\n".join(sections)
+
+
+def _system_prompt(db: Session, interview: Interview, query: str) -> str:
+    prompt = _interviewer_prompt(interview)
+    context = build_context(db, interview, query)
+    if context:
+        prompt += PERSONALIZATION_PROMPT.format(context=context)
+    return prompt
+
+
+def generate_first_question(db: Session, interview: Interview) -> str:
+    query = (
+        f"target role {interview.role}; interview type {interview.interview_type}; "
+        f"difficulty {interview.difficulty}; "
+        "resume skills projects job requirements previous interview weaknesses"
+    )
+    return _ask(_system_prompt(db, interview, query), FIRST_QUESTION_REQUEST)
+
+
+def generate_next_question(
+    db: Session,
+    interview: Interview,
+    previous_question: str,
+    candidate_answer: str,
+) -> str:
+    query = (
+        f"role {interview.role}; interview {interview.interview_type}; "
+        f"difficulty {interview.difficulty}; previous question {previous_question}; "
+        f"candidate answer {candidate_answer}; "
+        "resume projects skills job requirements previous weaknesses"
+    )
+    return _ask(
+        _system_prompt(db, interview, query),
+        NEXT_QUESTION_REQUEST.format(
+            previous_question=previous_question, candidate_answer=candidate_answer
         ),
     )
 
-    return [list(item.values) for item in result.embeddings]
+
+def evaluate_answer(question: str, answer: str) -> dict:
+    raw = (EVALUATION_PROMPT | get_llm() | StrOutputParser()).invoke(
+        {"human": EVALUATION_REQUEST.format(question=question, answer=answer)}
+    )
+    result = parse_json(raw)
+    if not isinstance(result, dict):
+        raise ValueError("AI evaluation returned invalid data")
+    return result
 
 
-def embed_documents(chunks: list[str]) -> list[list[float]]:
-    if not chunks:
-        return []
+def _unique_items(values: Any, limit: int = 3) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values if isinstance(values, list) else []:
+        text = str(value or "").strip()
+        key = " ".join(text.lower().split())
+        if text and key not in seen:
+            seen.add(key)
+            result.append(text)
+        if len(result) >= limit:
+            break
+    return result
 
-    return _embed(
-        chunks,
-        "RETRIEVAL_DOCUMENT",
+
+def generate_final_feedback(
+    db: Session,
+    interview: Interview,
+    transcript: str,
+    overall_score: float,
+) -> str:
+    query = (
+        f"role {interview.role}; interview performance; resume; job description; "
+        "previous interview strengths weaknesses improvement areas"
+    )
+    raw = _ask(
+        _system_prompt(db, interview, query),
+        FINAL_FEEDBACK_REQUEST.format(
+            role=interview.role,
+            interview_type=interview.interview_type,
+            difficulty=interview.difficulty,
+            transcript=transcript,
+            overall_score=overall_score,
+        ),
+    )
+
+    result = parse_json(raw)
+    if not isinstance(result, dict):
+        raise ValueError("The model returned invalid final feedback")
+
+    result["overall_score"] = overall_score
+    result["strengths"] = _unique_items(result.get("strengths"))
+    result["improvements"] = _unique_items(result.get("improvements"))
+
+    if len(result["strengths"]) < 3:
+        result["strengths"] += ["Review the question-level evidence for additional strengths."] * (
+            3 - len(result["strengths"])
+        )
+    if len(result["improvements"]) < 3:
+        result["improvements"] += [
+            "Use the lowest-scoring response as the next focused practice target."
+        ] * (3 - len(result["improvements"]))
+
+    if not isinstance(result.get("framework"), dict):
+        result["framework"] = {
+            "name": "Answer-specific structure",
+            "when_to_use": (
+                "Choose a structure that matches the question type "
+                "instead of applying one framework to every answer."
+            ),
+        }
+
+    return json.dumps(result, ensure_ascii=False)
+
+
+def clean_text(value: str) -> str:
+    value = (value or "").replace("\x00", " ").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [" ".join(line.split()) for line in value.split("\n")]
+    cleaned = "\n".join(lines)
+    while "\n\n\n" in cleaned:
+        cleaned = cleaned.replace("\n\n\n", "\n\n")
+    return cleaned.strip()
+
+
+def extract_upload_text(file: UploadFile) -> str:
+    data = file.file.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("File is too large. Maximum size is 8 MB.")
+
+    filename = (file.filename or "").lower()
+    content_type = (file.content_type or "").lower()
+
+    if filename.endswith(".pdf") or content_type == "application/pdf":
+        from pypdf import PdfReader
+
+        pages = [page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages]
+        return clean_text("\n\n".join(pages))
+
+    if filename.endswith(".docx") or content_type.endswith("wordprocessingml.document"):
+        from docx import Document as WordDocument
+
+        paragraphs = [p.text for p in WordDocument(BytesIO(data)).paragraphs if p.text.strip()]
+        return clean_text("\n\n".join(paragraphs))
+
+    if filename.endswith((".txt", ".md")) or content_type.startswith("text/"):
+        return clean_text(data.decode("utf-8", errors="ignore"))
+
+    raise ValueError("Unsupported file format. Upload PDF, DOCX, TXT or MD.")
+
+
+def _source_filter(user_id: int, source_type: str, interview_id: Optional[int]):
+    return (
+        CandidateKnowledge.user_id == user_id,
+        CandidateKnowledge.source_type == source_type,
+        (
+            CandidateKnowledge.interview_id.is_(None)
+            if interview_id is None
+            else CandidateKnowledge.interview_id == interview_id
+        ),
     )
 
 
-def embed_query(query: str) -> list[float]:
-    return _embed(
-        query,
-        "RETRIEVAL_QUERY",
-    )[0]
+def count_chunks(
+    db: Session, user_id: int, source_type: str, interview_id: Optional[int] = None
+) -> int:
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(CandidateKnowledge)
+            .where(*_source_filter(user_id, source_type, interview_id))
+        )
+        or 0
+    )
 
 
-def _vector_literal(vector: list[float]) -> str:
-    return "[" + ",".join(
-        f"{float(value):.8f}"
-        for value in vector
-    ) + "]"
-
-
-def _delete_source(
-    db: Session,
-    *,
-    user_id: int,
-    source_type: str,
-    interview_id: Optional[int] = None,
+def delete_source(
+    db: Session, user_id: int, source_type: str, interview_id: Optional[int] = None
 ) -> None:
-    if interview_id is None:
-        db.execute(
-            text(
-                """
-                DELETE FROM candidate_knowledge
-                WHERE user_id = :user_id
-                  AND source_type = :source_type
-                  AND interview_id IS NULL
-                """
-            ),
-            {
-                "user_id": user_id,
-                "source_type": source_type,
-            },
-        )
-    else:
-        db.execute(
-            text(
-                """
-                DELETE FROM candidate_knowledge
-                WHERE user_id = :user_id
-                  AND source_type = :source_type
-                  AND interview_id = :interview_id
-                """
-            ),
-            {
-                "user_id": user_id,
-                "source_type": source_type,
-                "interview_id": interview_id,
-            },
-        )
+    db.execute(
+        delete(CandidateKnowledge).where(*_source_filter(user_id, source_type, interview_id))
+    )
 
 
 def index_text(
@@ -228,535 +486,30 @@ def index_text(
     interview_id: Optional[int] = None,
     replace: bool = False,
 ) -> int:
-    content = _clean_text(content)
-
-    if not content:
+    chunks = TEXT_SPLITTER.split_text(clean_text(content))
+    if not chunks:
         return 0
 
-    ensure_rag_schema(db)
+    embeddings = get_embeddings().embed_documents(chunks)
 
-    if replace:
-        _delete_source(
-            db,
-            user_id=user_id,
-            source_type=source_type,
-            interview_id=interview_id,
+    try:
+        if replace:
+            delete_source(db, user_id, source_type, interview_id)
+
+        db.add_all(
+            CandidateKnowledge(
+                user_id=user_id,
+                interview_id=interview_id,
+                source_type=source_type,
+                source_name=(source_name or "unknown")[:255],
+                content=chunk,
+                embedding=list(vector),
+            )
+            for chunk, vector in zip(chunks, embeddings)
         )
-
-    chunks = chunk_text(content)
-    embeddings = embed_documents(chunks)
-
-    for chunk, embedding in zip(chunks, embeddings):
-        db.execute(
-            text(
-                """
-                INSERT INTO candidate_knowledge
-                    (
-                        user_id,
-                        interview_id,
-                        source_type,
-                        source_name,
-                        content,
-                        embedding
-                    )
-                VALUES
-                    (
-                        :user_id,
-                        :interview_id,
-                        :source_type,
-                        :source_name,
-                        :content,
-                        CAST(:embedding AS vector)
-                    )
-                """
-            ),
-            {
-                "user_id": user_id,
-                "interview_id": interview_id,
-                "source_type": source_type,
-                "source_name": source_name,
-                "content": chunk,
-                "embedding": _vector_literal(embedding),
-            },
-        )
-
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return len(chunks)
-
-
-def extract_upload_text(file: UploadFile) -> str:
-    data = file.file.read(
-        MAX_FILE_BYTES + 1
-    )
-
-    if len(data) > MAX_FILE_BYTES:
-        raise ValueError(
-            "Resume file is too large. Maximum size is 8 MB."
-        )
-
-    filename = (
-        file.filename or ""
-    ).lower()
-
-    content_type = (
-        file.content_type or ""
-    ).lower()
-
-    if (
-        filename.endswith(".pdf")
-        or content_type == "application/pdf"
-    ):
-        from io import BytesIO
-        from pypdf import PdfReader
-
-        reader = PdfReader(
-            BytesIO(data)
-        )
-
-        pages = [
-            page.extract_text() or ""
-            for page in reader.pages
-        ]
-
-        return _clean_text(
-            "\n\n".join(pages)
-        )
-
-    if (
-        filename.endswith(".docx")
-        or content_type.endswith(
-            "wordprocessingml.document"
-        )
-    ):
-        from io import BytesIO
-        from docx import Document
-
-        document = Document(
-            BytesIO(data)
-        )
-
-        paragraphs = [
-            paragraph.text
-            for paragraph in document.paragraphs
-            if paragraph.text.strip()
-        ]
-
-        return _clean_text(
-            "\n\n".join(paragraphs)
-        )
-
-    if (
-        filename.endswith((".txt", ".md"))
-        or content_type.startswith("text/")
-    ):
-        return _clean_text(
-            data.decode(
-                "utf-8",
-                errors="ignore",
-            )
-        )
-
-    raise ValueError(
-        "Unsupported resume format. Upload PDF, DOCX, TXT or MD."
-    )
-
-
-def _retrieve_source(
-    db: Session,
-    *,
-    user_id: int,
-    query_embedding: list[float],
-    source_type: str,
-    top_k: int,
-    interview_id: Optional[int],
-    interview_specific: bool,
-) -> list[dict]:
-    vector = _vector_literal(
-        query_embedding
-    )
-
-    if interview_specific:
-        if interview_id is None:
-            return []
-
-        condition = """
-            AND interview_id = :interview_id
-        """
-    else:
-        condition = """
-            AND interview_id IS NULL
-        """
-
-    rows = db.execute(
-        text(
-            f"""
-            SELECT
-                id,
-                source_type,
-                source_name,
-                content,
-                1 - (
-                    embedding <=> CAST(
-                        :query_embedding AS vector
-                    )
-                ) AS similarity
-            FROM candidate_knowledge
-            WHERE user_id = :user_id
-              AND source_type = :source_type
-              {condition}
-            ORDER BY
-                embedding <=> CAST(
-                    :query_embedding AS vector
-                )
-            LIMIT :top_k
-            """
-        ),
-        {
-            "user_id": user_id,
-            "source_type": source_type,
-            "interview_id": interview_id,
-            "query_embedding": vector,
-            "top_k": max(
-                1,
-                min(
-                    int(top_k),
-                    MAX_TOP_K,
-                ),
-            ),
-        },
-    ).mappings().all()
-
-    useful = [
-        row
-        for row in rows
-        if float(
-            row["similarity"] or 0
-        ) >= 0.30
-    ]
-
-    if not useful:
-        useful = rows[:top_k]
-
-    return [dict(row) for row in useful]
-
-
-def build_rag_context(
-    db: Session,
-    *,
-    user_id: int,
-    query: str,
-    top_k: int = DEFAULT_TOP_K,
-    interview_id: Optional[int] = None,
-) -> str:
-    if interview_id is None:
-        return ""
-
-    try:
-        ensure_rag_schema(db)
-
-        query_embedding = embed_query(
-            query
-        )
-
-        resume_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="resume",
-            top_k=RESUME_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        job_description_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="job_description",
-            top_k=JOB_DESCRIPTION_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        preference_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="interview_preferences",
-            top_k=PREFERENCES_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        performance_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="interview_performance",
-            top_k=PERFORMANCE_TOP_K,
-            interview_id=None,
-            interview_specific=False,
-        )
-
-        sections: list[str] = []
-
-        if resume_matches:
-            sections.append(
-                "=== CURRENT INTERVIEW RESUME ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in resume_matches
-                )
-            )
-
-        if job_description_matches:
-            sections.append(
-                "=== CURRENT INTERVIEW JOB DESCRIPTION ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in job_description_matches
-                )
-            )
-
-        if preference_matches:
-            sections.append(
-                "=== CURRENT INTERVIEW PREFERENCES ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in preference_matches
-                )
-            )
-
-        if performance_matches:
-            sections.append(
-                "=== PREVIOUS INTERVIEW PERFORMANCE ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in performance_matches
-                )
-            )
-
-        return "\n\n---\n\n".join(
-            sections
-        )
-
-    except Exception:
-        db.rollback()
-        return ""
-
-
-def retrieve_resume_context(
-    db: Session,
-    *,
-    user_id: int,
-    query: str,
-    interview_id: Optional[int] = None,
-    top_k: int = RESUME_TOP_K,
-) -> str:
-    if interview_id is None:
-        return ""
-
-    try:
-        ensure_rag_schema(db)
-
-        query_embedding = embed_query(
-            query
-        )
-
-        matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="resume",
-            top_k=top_k,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        return "\n\n".join(
-            row["content"]
-            for row in matches
-        )
-
-    except Exception:
-        db.rollback()
-        return ""
-
-
-def debug_rag_context(
-    db: Session,
-    *,
-    user_id: int,
-    query: str,
-    interview_id: Optional[int] = None,
-    top_k: int = DEFAULT_TOP_K,
-) -> dict:
-    if interview_id is None:
-        return {
-            "interview_id": None,
-            "context": "",
-            "sources": [],
-        }
-
-    try:
-        ensure_rag_schema(db)
-
-        query_embedding = embed_query(
-            query
-        )
-
-        resume_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="resume",
-            top_k=RESUME_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        job_description_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="job_description",
-            top_k=JOB_DESCRIPTION_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        preference_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="interview_preferences",
-            top_k=PREFERENCES_TOP_K,
-            interview_id=interview_id,
-            interview_specific=True,
-        )
-
-        performance_matches = _retrieve_source(
-            db,
-            user_id=user_id,
-            query_embedding=query_embedding,
-            source_type="interview_performance",
-            top_k=PERFORMANCE_TOP_K,
-            interview_id=None,
-            interview_specific=False,
-        )
-
-        matches = (
-            resume_matches
-            + job_description_matches
-            + preference_matches
-            + performance_matches
-        )
-
-        context_sections: list[str] = []
-
-        if resume_matches:
-            context_sections.append(
-                "=== CURRENT INTERVIEW RESUME ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in resume_matches
-                )
-            )
-
-        if job_description_matches:
-            context_sections.append(
-                "=== CURRENT INTERVIEW JOB DESCRIPTION ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in job_description_matches
-                )
-            )
-
-        if preference_matches:
-            context_sections.append(
-                "=== CURRENT INTERVIEW PREFERENCES ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in preference_matches
-                )
-            )
-
-        if performance_matches:
-            context_sections.append(
-                "=== PREVIOUS INTERVIEW PERFORMANCE ===\n"
-                + "\n\n".join(
-                    row["content"]
-                    for row in performance_matches
-                )
-            )
-
-        context = "\n\n---\n\n".join(
-            context_sections
-        )
-
-        return {
-            "interview_id": interview_id,
-            "context": context,
-            "sources": [
-                {
-                    "id": row["id"],
-                    "source_type": row["source_type"],
-                    "source_name": row["source_name"],
-                    "similarity": float(
-                        row["similarity"] or 0
-                    ),
-                    "content": row["content"],
-                }
-                for row in matches
-            ],
-        }
-
-    except Exception as exc:
-        db.rollback()
-
-        return {
-            "interview_id": interview_id,
-            "context": "",
-            "sources": [],
-            "error": str(exc),
-        }
-
-
-def index_interview_performance(
-    db: Session,
-    *,
-    user_id: int,
-    role: str,
-    interview_type: str,
-    difficulty: str,
-    questions_and_answers: str,
-    final_feedback: str,
-) -> int:
-    content = f"""
-Previous interview performance
-
-Role: {role}
-
-Interview type: {interview_type}
-
-Difficulty: {difficulty}
-
-Question and answer history:
-
-{questions_and_answers}
-
-Final coaching feedback:
-
-{final_feedback}
-"""
-
-    return index_text(
-        db,
-        user_id=user_id,
-        content=content,
-        source_type="interview_performance",
-        source_name=f"{role} interview performance",
-        interview_id=None,
-        replace=False,
-    )
